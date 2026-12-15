@@ -66,12 +66,14 @@ public final class RemarkableAPIClient: RemarkableClientProtocol, @unchecked Sen
         pingConfig.timeoutIntervalForRequest = 1.8
         pingConfig.timeoutIntervalForResource = 2.5
         pingConfig.waitsForConnectivity = false
+        pingConfig.connectionProxyDictionary = [:]
         self.pingSession = URLSession(configuration: pingConfig)
 
         let transferConfig = URLSessionConfiguration.ephemeral
         transferConfig.timeoutIntervalForRequest = 120
         transferConfig.timeoutIntervalForResource = 300
         transferConfig.waitsForConnectivity = false
+        transferConfig.connectionProxyDictionary = [:]
         self.transferSession = URLSession(configuration: transferConfig)
     }
 
@@ -128,26 +130,69 @@ public final class RemarkableAPIClient: RemarkableClientProtocol, @unchecked Sen
             .appendingPathComponent(documentID)
             .appendingPathComponent("placeholder")
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-
-        let tempURL: URL
-        let response: URLResponse
-        do {
-            (tempURL, response) = try await transferSession.download(for: request)
-        } catch let error as URLError {
-            throw mapURLError(error)
-        }
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rm_dl_\(UUID().uuidString).pdf.part")
 
         defer {
             try? FileManager.default.removeItem(at: tempURL)
         }
 
-        guard let http = response as? HTTPURLResponse else {
-            throw RemarkableError.invalidResponse
+        // reMarkable's embedded web server sends both `Content-Length` and `Transfer-Encoding: chunked`,
+        // which can cause URLSession to hang. `/usr/bin/curl --noproxy '*'` handles this cleanly.
+        let statusCode: Int = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+                process.arguments = [
+                    "--noproxy", "*",
+                    "-sS",
+                    "-L",
+                    "--connect-timeout", "10",
+                    "--max-time", "300",
+                    "-o", tempURL.path,
+                    "-w", "%{http_code}",
+                    url.absoluteString
+                ]
+
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
+
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
+
+                process.waitUntilExit()
+
+                let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                let statusString = String(data: outData, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let code = Int(statusString) ?? 0
+
+                if process.terminationStatus != 0 {
+                    switch process.terminationStatus {
+                    case 28:
+                        continuation.resume(throwing: RemarkableError.timeout)
+                    case 6, 7, 52, 56:
+                        continuation.resume(throwing: RemarkableError.notConnected)
+                    default:
+                        continuation.resume(throwing: code > 0 ? RemarkableError.httpError(code) : RemarkableError.notConnected)
+                    }
+                    return
+                }
+
+                continuation.resume(returning: code)
+            }
         }
-        guard (200..<300).contains(http.statusCode) else {
-            throw RemarkableError.httpError(http.statusCode)
+
+        try Task.checkCancellation()
+
+        guard (200..<300).contains(statusCode) else {
+            throw RemarkableError.httpError(statusCode)
         }
 
         let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
